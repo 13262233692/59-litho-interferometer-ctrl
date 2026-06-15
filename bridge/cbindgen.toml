@@ -1,0 +1,9 @@
+[defines]
+"USE_HUGEPAGES" = "USE_HUGEPAGES"
+"USE_RT_SCHED" = "USE_RT_SCHED"
+
+language = "C"
+include_guard = "INTERFEROMETER_BRIDGE_H"
+autogen_warning = "/* Auto-generated. Do not edit. */"
+tab_width = 4
+style = "both"

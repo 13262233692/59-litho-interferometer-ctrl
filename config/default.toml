@@ -1,0 +1,35 @@
+[pcie]
+vendor_id = 0x10EE
+device_id = 0x903F
+bar_index = 0
+bar_size_mb = 16
+dma_ring_count = 4096
+dma_buffer_mb = 32
+use_hugepages = true
+poll_interval_ns = 100
+batch_size = 64
+cpu_affinity = 2
+sched_priority = 99
+
+[ekf]
+mass = 25.0
+damping = 0.5
+vcm_inductance = 0.001
+vcm_resistance = 2.0
+force_constant = 10.0
+moment_inertia_x = 0.1
+moment_inertia_y = 0.1
+moment_inertia_z = 0.2
+angular_damping = 0.01
+wavelength_nm = 632.8
+lever_arm_x = 0.025
+lever_arm_y = 0.025
+meas_noise_pos_nm = 0.1
+meas_noise_ang_rad = 1.0e-7
+
+[service]
+shm_name = "/litho_interferometer_ring"
+output_pipe = "/tmp/ekf_output"
+log_level = "info"
+max_iterations = 1000000
+stats_interval_ms = 1000
