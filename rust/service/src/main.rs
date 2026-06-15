@@ -19,6 +19,15 @@ use ekf_core::ffi::compute_crc32;
 #[cfg(target_os = "linux")]
 use ekf_core::ffi::verify_frame_seal;
 
+use ekf_core::feedforward::PiezoFeedforward;
+use ekf_core::ekf::EKFOutput;
+
+mod dac_encoder;
+mod raw_socket;
+
+use dac_encoder::{DACControlFrame, MacAddress, DAC_FRAME_SIZE};
+use raw_socket::RawSocket;
+
 #[cfg(target_os = "linux")]
 const SHM_SIZE: usize = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
@@ -52,6 +61,27 @@ struct ServiceConfig {
     pcie: PCIeConfig,
     ekf: EKFConfig,
     service: ServiceParams,
+    dac: DACConfig,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[allow(dead_code)]
+struct DACConfig {
+    enable: bool,
+    interface: String,
+    target_mac: String,
+    prediction_horizon_ns: u64,
+}
+
+impl Default for DACConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            interface: "eth0".to_string(),
+            target_mac: "FF:FF:FF:FF:FF:FF".to_string(),
+            prediction_horizon_ns: 10_000,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -362,6 +392,36 @@ fn default_ekf_output() -> EKFOutputFFI {
     }
 }
 
+fn ffi_output_to_ekf_output(ffi: &EKFOutputFFI) -> EKFOutput {
+    use ekf_core::state::StateVector18;
+    EKFOutput {
+        state: StateVector18 {
+            x: ffi.state.x,
+            y: ffi.state.y,
+            z: ffi.state.z,
+            vx: ffi.state.vx,
+            vy: ffi.state.vy,
+            vz: ffi.state.vz,
+            ax: ffi.state.ax,
+            ay: ffi.state.ay,
+            az: ffi.state.az,
+            theta_x: ffi.state.theta_x,
+            theta_y: ffi.state.theta_y,
+            theta_z: ffi.state.theta_z,
+            omega_x: ffi.state.omega_x,
+            omega_y: ffi.state.omega_y,
+            omega_z: ffi.state.omega_z,
+            fvcm_x: ffi.state.fvcm_x,
+            fvcm_y: ffi.state.fvcm_y,
+            fvcm_z: ffi.state.fvcm_z,
+        },
+        p_diag: ffi.p_diag,
+        timestamp_ns: ffi.timestamp_ns,
+        innovation_count: ffi.innovation_count,
+        nees: ffi.nees,
+    }
+}
+
 fn format_output(out: &EKFOutputFFI) -> String {
     format!(
         "t={:.0} x={:.3}nm y={:.3}nm z={:.3}nm tx={:.6}rad ty={:.6}rad tz={:.6}rad vx={:.3} vy={:.3} vz={:.3} nees={:.6}",
@@ -401,6 +461,24 @@ fn run_simulation_mode(cfg: &ServiceConfig) -> io::Result<()> {
 
     let mut output = default_ekf_output();
 
+    let mut feedforward = PiezoFeedforward::new();
+    feedforward.set_prediction_horizon(cfg.dac.prediction_horizon_ns);
+    let mut dac_frame = DACControlFrame::new();
+
+    let mut raw_socket = if cfg.dac.enable {
+        let mac = MacAddress::from_str(&cfg.dac.target_mac)
+            .unwrap_or(MacAddress::BROADCAST);
+        match RawSocket::open(&cfg.dac.interface, mac) {
+            Ok(sock) => Some(sock),
+            Err(e) => {
+                log::warn!("Failed to open DAC raw socket: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let start = Instant::now();
     let max_iter = cfg.service.max_iterations;
     let dt_ns: u64 = 10_000;
@@ -417,6 +495,9 @@ fn run_simulation_mode(cfg: &ServiceConfig) -> io::Result<()> {
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
+
+    let mut compensation_us_total: f64 = 0.0;
+    let mut compensation_count: u64 = 0;
 
     for i in 0..max_iter {
         let ts = i * dt_ns;
@@ -439,14 +520,51 @@ fn run_simulation_mode(cfg: &ServiceConfig) -> io::Result<()> {
             break;
         }
 
+        if cfg.dac.enable {
+            let t0 = Instant::now();
+
+            let ekf_out = ffi_output_to_ekf_output(&output);
+            let voltages = feedforward.compute_compensation(&ekf_out);
+
+            dac_frame.encode(&voltages, output.timestamp_ns, (i & 0xFFFF) as u16, true);
+
+            if let Some(sock) = &mut raw_socket {
+                let _ = sock.send_frame(&mut dac_frame, output.timestamp_ns);
+            }
+
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            compensation_us_total += dt;
+            compensation_count += 1;
+
+            if i % 10000 == 0 {
+                log::debug!(
+                    "DAC HEX[{}]: {} | Vx={:+.3}V Vy={:+.3}V Vz={:+.3}V",
+                    i,
+                    dac_frame.to_hex_string(),
+                    voltages[0], voltages[1], voltages[2],
+                );
+            }
+        }
+
         if i % 10000 == 0 {
             writeln!(writer, "[SIM] {}", format_output(&output))?;
+        }
+
+        if i % 100000 == 0 && compensation_count > 0 {
+            let avg = compensation_us_total / (compensation_count as f64);
+            log::info!("Avg compensation latency: {:.3} μs (count={})", avg, compensation_count);
         }
     }
 
     let elapsed = start.elapsed();
     let throughput = max_iter as f64 / elapsed.as_secs_f64();
     writeln!(writer, "Simulation complete: {} iterations in {:.3}s, throughput: {:.0} Hz", max_iter, elapsed.as_secs_f64(), throughput)?;
+
+    if compensation_count > 0 {
+        let avg = compensation_us_total / (compensation_count as f64);
+        log::info!("Final: {} DAC frames sent, avg latency {:.3} μs", compensation_count, avg);
+    }
+
     writer.flush()?;
 
     Ok(())
@@ -460,9 +578,30 @@ fn run_shared_memory_mode(cfg: &ServiceConfig) -> io::Result<()> {
 
     let mut output = default_ekf_output();
 
+    let mut feedforward = PiezoFeedforward::new();
+    feedforward.set_prediction_horizon(cfg.dac.prediction_horizon_ns);
+    let mut dac_frame = DACControlFrame::new();
+
+    let mut raw_socket = if cfg.dac.enable {
+        let mac = MacAddress::from_str(&cfg.dac.target_mac)
+            .unwrap_or(MacAddress::BROADCAST);
+        match RawSocket::open(&cfg.dac.interface, mac) {
+            Ok(sock) => Some(sock),
+            Err(e) => {
+                log::warn!("Failed to open DAC raw socket: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut total_frames: u64 = 0;
     let mut last_stats = Instant::now();
     let stats_interval_ms = cfg.service.stats_interval_ms;
+
+    let mut compensation_us_total: f64 = 0.0;
+    let mut compensation_count: u64 = 0;
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -480,6 +619,28 @@ fn run_shared_memory_mode(cfg: &ServiceConfig) -> io::Result<()> {
 
                 total_frames += 1;
 
+                if cfg.dac.enable {
+                    let t0 = Instant::now();
+
+                    let ekf_out = ffi_output_to_ekf_output(&output);
+                    let voltages = feedforward.compute_compensation(&ekf_out);
+
+                    dac_frame.encode(
+                        &voltages,
+                        output.timestamp_ns,
+                        (total_frames & 0xFFFF) as u16,
+                        true,
+                    );
+
+                    if let Some(sock) = &mut raw_socket {
+                        let _ = sock.send_frame(&mut dac_frame, &voltages, output.timestamp_ns);
+                    }
+
+                    let dt = t0.elapsed().as_secs_f64() * 1e6;
+                    compensation_us_total += dt;
+                    compensation_count += 1;
+                }
+
                 if total_frames % 10000 == 0 {
                     writeln!(writer, "[LIVE] {}", format_output(&output))?;
                     writer.flush()?;
@@ -487,9 +648,15 @@ fn run_shared_memory_mode(cfg: &ServiceConfig) -> io::Result<()> {
 
                 if last_stats.elapsed().as_millis() as u64 >= stats_interval_ms {
                     let (torn, crc_bad, seq_fail) = shm.local_counters();
+                    let avg_comp = if compensation_count > 0 {
+                        compensation_us_total / (compensation_count as f64)
+                    } else {
+                        0.0
+                    };
                     log::info!(
-                        "Stats: frames={}, innovation_count={}, torn_write={}, crc_mismatch={}, seqlock_fail={}",
-                        total_frames, output.innovation_count, torn, crc_bad, seq_fail
+                        "Stats: frames={}, innovation_count={}, torn_write={}, crc_mismatch={}, seqlock_fail={}, dac_frames={}, avg_dac_latency={:.3}μs",
+                        total_frames, output.innovation_count, torn, crc_bad, seq_fail,
+                        compensation_count, avg_comp
                     );
                     last_stats = Instant::now();
                 }
@@ -507,34 +674,205 @@ fn run_shared_memory_mode(_cfg: &ServiceConfig) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Live mode requires Linux POSIX shm"))
 }
 
+fn print_help() {
+    eprintln!("Litho Interferometer Service - Piezo Feedforward Controller");
+    eprintln!();
+    eprintln!("Usage: interferometer_service [OPTIONS] [mode]");
+    eprintln!();
+    eprintln!("Modes:");
+    eprintln!("  sim    Simulation mode (default)");
+    eprintln!("  live   Live shared memory mode (Linux only)");
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  --config <path>        Config file path (default: config/default.toml)");
+    eprintln!("  --mode <sim|live>      Operating mode (overrides positional arg)");
+    eprintln!("  --dac-enable           Enable piezo DAC output");
+    eprintln!("  --dac-disable          Disable piezo DAC output");
+    eprintln!("  --dac-mac <MAC>        Target MAC address for DAC (e.g. 00:11:22:33:44:55)");
+    eprintln!("  --dac-interface <if>   Network interface name (e.g. eth0)");
+    eprintln!("  --dac-horizon <ns>     Prediction horizon in nanoseconds");
+    eprintln!("  -h, --help             Show this help");
+}
+
+struct ParsedArgs {
+    config_path: String,
+    mode: Option<String>,
+    dac_enable: Option<bool>,
+    dac_mac: Option<String>,
+    dac_interface: Option<String>,
+    dac_horizon: Option<u64>,
+    mode_positional: String,
+}
+
+fn parse_args() -> ParsedArgs {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut parsed = ParsedArgs {
+        config_path: "config/default.toml".to_string(),
+        mode: None,
+        dac_enable: None,
+        dac_mac: None,
+        dac_interface: None,
+        dac_horizon: None,
+        mode_positional: "sim".to_string(),
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                if i < args.len() {
+                    parsed.config_path = args[i].clone();
+                }
+            }
+            "--mode" => {
+                i += 1;
+                if i < args.len() {
+                    parsed.mode = Some(args[i].clone());
+                }
+            }
+            "--dac-enable" => {
+                parsed.dac_enable = Some(true);
+            }
+            "--dac-disable" => {
+                parsed.dac_enable = Some(false);
+            }
+            "--dac-mac" => {
+                i += 1;
+                if i < args.len() {
+                    parsed.dac_mac = Some(args[i].clone());
+                }
+            }
+            "--dac-interface" => {
+                i += 1;
+                if i < args.len() {
+                    parsed.dac_interface = Some(args[i].clone());
+                }
+            }
+            "--dac-horizon" => {
+                i += 1;
+                if i < args.len() {
+                    if let Ok(v) = args[i].parse::<u64>() {
+                        parsed.dac_horizon = Some(v);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other if other.starts_with("-") => {
+                eprintln!("Unknown option: {}", other);
+                print_help();
+                std::process::exit(1);
+            }
+            other => {
+                positional.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if positional.len() >= 1 {
+        parsed.mode_positional = positional[0].clone();
+    }
+
+    parsed
+}
+
+fn apply_cli_overrides(mut cfg: ServiceConfig, args: &ParsedArgs) -> ServiceConfig {
+    if let Some(enable) = args.dac_enable {
+        cfg.dac.enable = enable;
+    }
+    if let Some(mac) = &args.dac_mac {
+        cfg.dac.target_mac = mac.clone();
+    }
+    if let Some(iface) = &args.dac_interface {
+        cfg.dac.interface = iface.clone();
+    }
+    if let Some(horizon) = args.dac_horizon {
+        cfg.dac.prediction_horizon_ns = horizon;
+    }
+    cfg
+}
+
 fn main() {
     env_logger::init();
 
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "config/default.toml".to_string());
+    let args = parse_args();
 
-    let cfg = load_config(&config_path).unwrap_or_else(|e| {
+    let config_path = args.config_path.clone();
+
+    let mut cfg = load_config(&config_path).unwrap_or_else(|e| {
         eprintln!("Failed to load config '{}': {}", config_path, e);
-        std::process::exit(1);
+        eprintln!("Using default configuration...");
+        ServiceConfig {
+            pcie: PCIeConfig {
+                vendor_id: 0x10EE,
+                device_id: 0x7011,
+                bar_index: 0,
+                bar_size_mb: 128,
+                dma_ring_count: 1024,
+                dma_buffer_mb: 64,
+                use_hugepages: true,
+                poll_interval_ns: 100,
+                batch_size: 64,
+                cpu_affinity: 0,
+                sched_priority: 99,
+            },
+            ekf: EKFConfig {
+                mass: 5.0,
+                damping: 100.0,
+                vcm_inductance: 1e-3,
+                vcm_resistance: 1.0,
+                force_constant: 50.0,
+                moment_inertia_x: 1e-3,
+                moment_inertia_y: 1e-3,
+                moment_inertia_z: 1e-3,
+                angular_damping: 0.1,
+                wavelength_nm: 632.8,
+                lever_arm_x: 0.1,
+                lever_arm_y: 0.1,
+                meas_noise_pos_nm: 0.1,
+                meas_noise_ang_rad: 1e-9,
+            },
+            service: ServiceParams {
+                shm_name: "/litho_interferometer".to_string(),
+                output_pipe: "/tmp/litho_output".to_string(),
+                log_level: "info".to_string(),
+                max_iterations: 10_000_000,
+                stats_interval_ms: 1000,
+            },
+            dac: DACConfig::default(),
+        }
     });
 
+    cfg = apply_cli_overrides(cfg, &args);
+
     log::info!("Initializing EKF with config: {:?}", cfg.ekf);
+    if cfg.dac.enable {
+        log::info!(
+            "DAC enabled: interface={}, target_mac={}, horizon={}ns",
+            cfg.dac.interface, cfg.dac.target_mac, cfg.dac.prediction_horizon_ns
+        );
+    }
+
     let rc = init_ekf_from_config(&cfg.ekf);
     if rc != 0 {
         log::error!("EKF initialization failed: rc={}", rc);
         std::process::exit(1);
     }
 
-    let mode = std::env::args()
-        .nth(2)
-        .unwrap_or_else(|| "sim".to_string());
+    let mode = args.mode.clone().unwrap_or(args.mode_positional.clone());
 
     let result = match mode.as_str() {
         "sim" => run_simulation_mode(&cfg),
         "live" => run_shared_memory_mode(&cfg),
         _ => {
             eprintln!("Unknown mode: {}. Use 'sim' or 'live'", mode);
+            print_help();
             std::process::exit(1);
         }
     };

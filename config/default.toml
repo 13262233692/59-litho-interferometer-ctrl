@@ -33,3 +33,9 @@ output_pipe = "/tmp/ekf_output"
 log_level = "info"
 max_iterations = 1000000
 stats_interval_ms = 1000
+
+[dac]
+enable = false
+interface = "eth0"
+target_mac = "00:11:22:33:44:55"
+prediction_horizon_ns = 10000
