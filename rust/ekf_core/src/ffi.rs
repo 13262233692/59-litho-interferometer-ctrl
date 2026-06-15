@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 static mut EKF_INSTANCE: Option<ExtendedKalmanFilter> = None;
 static EKF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-#[repr(C)]
+#[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug)]
 pub struct AxisFringeDataFFI {
     pub fringe_count: i32,
@@ -18,17 +18,54 @@ pub struct AxisFringeDataFFI {
     pub timestamp_ns: u64,
     pub axis_id: u16,
     pub status: u16,
+    pub reserved: u32,
 }
 
-#[repr(C)]
+const FRAME_MAGIC_VALUE: u32 = 0xDEADBEEF;
+
+#[inline]
+pub fn compute_crc32(frame: &InterferometerFrameFFI) -> u32 {
+    let byte_len = core::mem::size_of::<InterferometerFrameFFI>()
+        - core::mem::size_of::<u32>();
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            frame as *const InterferometerFrameFFI as *const u8,
+            byte_len,
+        )
+    };
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1) as i32 as u32;
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+#[inline]
+pub fn verify_frame_seal(frame: &InterferometerFrameFFI) -> bool {
+    if frame.magic != FRAME_MAGIC_VALUE {
+        return false;
+    }
+    let actual = compute_crc32(frame);
+    actual == frame.crc32
+}
+
+#[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug)]
 pub struct InterferometerFrameFFI {
     pub axes: [AxisFringeDataFFI; 6],
     pub frame_index: u64,
     pub hw_timestamp_ns: u64,
     pub dma_seq_no: u32,
+    pub reserved: u32,
+    pub magic: u32,
     pub crc32: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<InterferometerFrameFFI>() == 176);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +85,7 @@ pub struct EKFOutputFFI {
     pub p_diag: [f64; STATE_DIM],
     pub timestamp_ns: u64,
     pub innovation_count: u32,
+    pub _reserved: u32,
     pub nees: f64,
 }
 
@@ -71,6 +109,7 @@ impl From<EKFOutput> for EKFOutputFFI {
             p_diag: o.p_diag,
             timestamp_ns: o.timestamp_ns,
             innovation_count: o.innovation_count,
+            _reserved: 0,
             nees: o.nees,
         }
     }
@@ -149,6 +188,16 @@ pub extern "C" fn ekf_process_frame(frame: *const InterferometerFrameFFI, output
     }
 
     let frame_ref = unsafe { &*frame };
+
+    core::sync::atomic::fence(Ordering::Acquire);
+
+    if frame_ref.magic == FRAME_MAGIC_VALUE {
+        if !verify_frame_seal(frame_ref) {
+            return -4;
+        }
+    } else {
+        return -5;
+    }
 
     let fringe_x = frame_ref.axes[0].fringe_count;
     let fringe_y = frame_ref.axes[1].fringe_count;

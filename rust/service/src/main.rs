@@ -1,5 +1,7 @@
 use std::fs;
 use std::io::{self, Write, BufWriter};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -12,12 +14,37 @@ use ekf_core::ffi::{
     InterferometerFrameFFI, EKFOutputFFI, AxisFringeDataFFI,
 };
 
+use ekf_core::ffi::compute_crc32;
+
+#[cfg(target_os = "linux")]
+use ekf_core::ffi::verify_frame_seal;
+
 #[cfg(target_os = "linux")]
 const SHM_SIZE: usize = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const RING_BUFFER_CAPACITY: usize = 4096;
 #[cfg(target_os = "linux")]
 const FRAME_SIZE: usize = std::mem::size_of::<InterferometerFrameFFI>();
+#[cfg(target_os = "linux")]
+const SHARED_RING_HEADER_SIZE: usize = 4096;
+#[cfg(target_os = "linux")]
+const SEQLOCK_SLOT_SIZE: usize = 512;
+#[cfg(target_os = "linux")]
+const SEQLOCK_VERSION_BEGIN_OFFSET: usize = 0;
+#[cfg(target_os = "linux")]
+const SEQLOCK_FRAME_OFFSET: usize = 112;
+#[cfg(target_os = "linux")]
+const SEQLOCK_VERSION_END_OFFSET: usize = 504;
+#[cfg(target_os = "linux")]
+const HEADER_HEAD_OFFSET: usize = 64;
+#[cfg(target_os = "linux")]
+const HEADER_TAIL_OFFSET: usize = 72;
+#[cfg(target_os = "linux")]
+const HEADER_TORN_WRITE_OFFSET: usize = 48;
+#[cfg(target_os = "linux")]
+const HEADER_CRC_MISMATCH_OFFSET: usize = 56;
+#[cfg(target_os = "linux")]
+const HEADER_OVERFLOW_OFFSET: usize = 40;
 
 #[derive(Deserialize, Clone, Debug)]
 #[allow(dead_code)]
@@ -76,14 +103,40 @@ struct SharedMemoryReader {
     ptr: *mut u8,
     size: usize,
     fd: i32,
-    head_offset: usize,
-    tail_offset: usize,
+    torn_write_local: u64,
+    crc_mismatch_local: u64,
+    seqlock_fail_local: u64,
 }
 
 #[cfg(target_os = "linux")]
 unsafe impl Send for SharedMemoryReader {}
 #[cfg(target_os = "linux")]
 unsafe impl Sync for SharedMemoryReader {}
+
+#[cfg(target_os = "linux")]
+#[inline]
+unsafe fn atomic_load_u64(addr: *const u64) -> u64 {
+    let a = addr as *const AtomicU64;
+    (*a).load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+unsafe fn atomic_store_u64(addr: *mut u64, value: u64) {
+    let a = addr as *const AtomicU64;
+    (*(a as *mut AtomicU64)).store(value, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn hint_spin_loop() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        std::arch::asm!("pause", options(nomem, nostack));
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    std::hint::spin_loop();
+}
 
 #[cfg(target_os = "linux")]
 impl SharedMemoryReader {
@@ -114,61 +167,153 @@ impl SharedMemoryReader {
             ptr: ptr as *mut u8,
             size,
             fd,
-            head_offset: 0,
-            tail_offset: 8,
+            torn_write_local: 0,
+            crc_mismatch_local: 0,
+            seqlock_fail_local: 0,
         })
     }
 
     #[inline]
     fn read_head(&self) -> u64 {
         unsafe {
-            let p = self.ptr.add(self.head_offset) as *const u64;
-            ptr::read_volatile(p)
+            Ordering::Acquire.fence();
+            let p = self.ptr.add(HEADER_HEAD_OFFSET) as *const u64;
+            atomic_load_u64(p)
         }
     }
 
     #[inline]
     fn read_tail(&self) -> u64 {
         unsafe {
-            let p = self.ptr.add(self.tail_offset) as *const u64;
-            ptr::read_volatile(p)
+            Ordering::Acquire.fence();
+            let p = self.ptr.add(HEADER_TAIL_OFFSET) as *const u64;
+            atomic_load_u64(p)
         }
     }
 
     #[inline]
-    fn read_frame(&self, index: u64) -> Option<InterferometerFrameFFI> {
-        let data_offset = 128;
-        let slot = (index % RING_BUFFER_CAPACITY as u64) as usize;
-        let frame_offset = data_offset + slot * FRAME_SIZE;
+    unsafe fn slot_base(&self, slot_idx: usize) -> *mut u8 {
+        let slot_start = SHARED_RING_HEADER_SIZE + slot_idx * SEQLOCK_SLOT_SIZE;
+        self.ptr.add(slot_start)
+    }
 
-        if frame_offset + FRAME_SIZE > self.size {
+    #[inline]
+    fn read_frame_seqlock(&mut self, index: u64) -> Option<InterferometerFrameFFI> {
+        let slot = (index % RING_BUFFER_CAPACITY as u64) as usize;
+        if (SHARED_RING_HEADER_SIZE
+            + slot * SEQLOCK_SLOT_SIZE
+            + SEQLOCK_SLOT_SIZE)
+            > self.size
+        {
             return None;
         }
 
-        unsafe {
-            let frame_ptr = self.ptr.add(frame_offset) as *const InterferometerFrameFFI;
-            Some(ptr::read(frame_ptr))
+        let mut frame: InterferometerFrameFFI = unsafe { std::mem::zeroed() };
+        let mut read_ok = false;
+        let mut retries: u32 = 0;
+
+        while retries < 1024 {
+            Ordering::Acquire.fence();
+
+            let slot_base = unsafe { self.slot_base(slot) };
+            let v_begin_0_ptr =
+                unsafe { slot_base.add(SEQLOCK_VERSION_BEGIN_OFFSET) } as *const u64;
+            let v_begin_0 = unsafe { atomic_load_u64(v_begin_0_ptr) };
+
+            Ordering::Acquire.fence();
+
+            if (v_begin_0 & 1) != 0 {
+                hint_spin_loop();
+                retries += 1;
+                continue;
+            }
+
+            let frame_ptr =
+                unsafe { slot_base.add(SEQLOCK_FRAME_OFFSET) }
+                    as *const InterferometerFrameFFI;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    frame_ptr,
+                    &mut frame,
+                    1,
+                );
+            }
+
+            Ordering::Acquire.fence();
+
+            let v_end_ptr =
+                unsafe { slot_base.add(SEQLOCK_VERSION_END_OFFSET) } as *const u64;
+            let v_end = unsafe { atomic_load_u64(v_end_ptr) };
+
+            Ordering::Acquire.fence();
+
+            let v_begin_1 = unsafe { atomic_load_u64(v_begin_0_ptr) };
+
+            Ordering::AcqRel.fence();
+
+            if (v_begin_0 & 1) == 0
+                && v_begin_0 == v_end
+                && v_begin_0 == v_begin_1
+            {
+                read_ok = true;
+                break;
+            }
+
+            hint_spin_loop();
+            retries += 1;
         }
+
+        if !read_ok {
+            self.seqlock_fail_local = self.seqlock_fail_local.wrapping_add(1);
+            unsafe {
+                let p = self.ptr.add(HEADER_TORN_WRITE_OFFSET) as *mut u64;
+                let current = atomic_load_u64(p);
+                atomic_store_u64(p, current.wrapping_add(1));
+            }
+            self.torn_write_local = self.torn_write_local.wrapping_add(1);
+            return None;
+        }
+
+        if !verify_frame_seal(&frame) {
+            self.crc_mismatch_local = self.crc_mismatch_local.wrapping_add(1);
+            unsafe {
+                let p = self.ptr.add(HEADER_CRC_MISMATCH_OFFSET) as *mut u64;
+                let current = atomic_load_u64(p);
+                atomic_store_u64(p, current.wrapping_add(1));
+            }
+            return None;
+        }
+
+        Some(frame)
     }
 
     #[inline]
     fn try_pop(&mut self) -> Option<InterferometerFrameFFI> {
+        Ordering::Acquire.fence();
         let tail = self.read_tail();
         let head = self.read_head();
+        Ordering::Acquire.fence();
 
         if tail >= head {
             return None;
         }
 
-        let frame = self.read_frame(tail)?;
+        let frame = self.read_frame_seqlock(tail)?;
 
-        let new_tail = tail + 1;
+        let new_tail = tail.wrapping_add(1);
         unsafe {
-            let p = self.ptr.add(self.tail_offset) as *mut u64;
-            ptr::write_volatile(p, new_tail);
+            let p = self.ptr.add(HEADER_TAIL_OFFSET) as *mut u64;
+            Ordering::Release.fence();
+            atomic_store_u64(p, new_tail);
+            Ordering::SeqCst.fence();
         }
 
         Some(frame)
+    }
+
+    #[inline]
+    fn local_counters(&self) -> (u64, u64, u64) {
+        (self.torn_write_local, self.crc_mismatch_local, self.seqlock_fail_local)
     }
 }
 
@@ -212,6 +357,7 @@ fn default_ekf_output() -> EKFOutputFFI {
         p_diag: [0.0; 18],
         timestamp_ns: 0,
         innovation_count: 0,
+        _reserved: 0,
         nees: 0.0,
     }
 }
@@ -243,10 +389,13 @@ fn run_simulation_mode(cfg: &ServiceConfig) -> io::Result<()> {
             timestamp_ns: 0,
             axis_id: 0,
             status: 0,
+            reserved: 0,
         }; 6],
         frame_index: 0,
         hw_timestamp_ns: 0,
         dma_seq_no: 0,
+        reserved: 0,
+        magic: 0xDEADBEEF,
         crc32: 0,
     };
 
@@ -280,6 +429,9 @@ fn run_simulation_mode(cfg: &ServiceConfig) -> io::Result<()> {
         }
         frame.frame_index = i as u64;
         frame.hw_timestamp_ns = ts;
+
+        frame.crc32 = 0;
+        frame.crc32 = compute_crc32(&frame);
 
         let rc = ekf_process_frame(&frame, &mut output);
         if rc != 0 {
@@ -334,7 +486,11 @@ fn run_shared_memory_mode(cfg: &ServiceConfig) -> io::Result<()> {
                 }
 
                 if last_stats.elapsed().as_millis() as u64 >= stats_interval_ms {
-                    log::info!("Stats: frames={}, innovation_count={}", total_frames, output.innovation_count);
+                    let (torn, crc_bad, seq_fail) = shm.local_counters();
+                    log::info!(
+                        "Stats: frames={}, innovation_count={}, torn_write={}, crc_mismatch={}, seqlock_fail={}",
+                        total_frames, output.innovation_count, torn, crc_bad, seq_fail
+                    );
                     last_stats = Instant::now();
                 }
             }

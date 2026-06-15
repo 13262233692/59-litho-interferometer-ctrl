@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/types.h>
 
 extern "C" {
     int32_t ekf_initialize_with_params(
@@ -34,14 +35,9 @@ static std::atomic<bool> g_running{true};
 
 static void signal_handler(int sig) {
     (void)sig;
-    g_running.store(false, std::memory_order_release);
+    g_running.store(false, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
-
-struct SharedRingBufferLayout {
-    alignas(64) std::atomic<uint64_t> head;
-    alignas(64) std::atomic<uint64_t> tail;
-    alignas(128) InterferometerFrame slots[4096];
-};
 
 class InterferometerCaptureService {
 public:
@@ -92,7 +88,7 @@ private:
             return false;
         }
 
-        size_t sz = sizeof(SharedRingBufferLayout);
+        size_t sz = SHARED_RING_TOTAL_SIZE;
         if (::ftruncate(fd, static_cast<off_t>(sz)) != 0) {
             ::perror("ftruncate");
             ::close(fd);
@@ -106,13 +102,39 @@ private:
             return false;
         }
 
-        shm_ = static_cast<SharedRingBufferLayout*>(ptr);
-        ::memset(shm_, 0, sz);
-        new (&shm_->head) std::atomic<uint64_t>(0);
-        new (&shm_->tail) std::atomic<uint64_t>(0);
+        ::memset(ptr, 0, sz);
+
+        shm_ = static_cast<SharedRingLayout*>(ptr);
+
+        litho_shm::atomic_store_u32(&shm_->header.header_magic, SHM_HEADER_MAGIC);
+        litho_shm::atomic_store_u32(&shm_->header.header_version, SHM_HEADER_VERSION);
+
+        {
+            struct timespec ts;
+            ::clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t epoch = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL
+                           + static_cast<uint64_t>(ts.tv_nsec);
+            litho_shm::atomic_store_u64(&shm_->header.epoch_ns, epoch);
+        }
+
+        litho_shm::atomic_store_u32(&shm_->header.writer_pid, static_cast<uint32_t>(::getpid()));
+        litho_shm::atomic_store_u64(&shm_->header.writer_generation, 1ULL);
+        litho_shm::atomic_store_u64(&shm_->header.torn_write_detected, 0ULL);
+        litho_shm::atomic_store_u64(&shm_->header.crc_mismatch_detected, 0ULL);
+        litho_shm::atomic_store_u64(&shm_->header.overflow_count, 0ULL);
+        litho_shm::atomic_store_u64(&shm_->header.head, 0ULL);
+        litho_shm::atomic_store_u64(&shm_->header.tail, 0ULL);
+
+        for (size_t i = 0; i < SHM_RING_CAPACITY; ++i) {
+            litho_shm::atomic_store_u32(&shm_->slots[i].version_begin, 0u);
+            litho_shm::atomic_store_u32(&shm_->slots[i].version_end, 0u);
+        }
+
+        litho_shm::memory_barrier_seqcst();
 
         ::close(fd);
-        ::fprintf(stderr, "[INFO] Shared memory ring buffer initialized\n");
+        ::fprintf(stderr, "[INFO] Shared memory ring buffer initialized (size=%zu MB)\n",
+                  sz / (1024 * 1024));
         return true;
     }
 
@@ -152,6 +174,7 @@ private:
             frame.frame_index = i;
             frame.hw_timestamp_ns = ts;
             frame.dma_seq_no = static_cast<uint32_t>(i & 0xFFFFFFFF);
+            frame.reserved = 0;
 
             int32_t rc = ekf_process_frame(&frame, &output);
             if (rc != 0) {
@@ -163,14 +186,16 @@ private:
 
             if (i % 100000 == 0) {
                 ::fprintf(stdout,
-                    "[SIM] t=%lu x=%.3fnm y=%.3fnm z=%.3fnm θx=%.6e θy=%.6e θz=%.6e\n",
+                    "[SIM] t=%lu x=%.3fnm y=%.3fnm z=%.3fnm θx=%.6e θy=%.6e θz=%.6e torn=%llu crc_bad=%llu\n",
                     ts,
                     output.state.x * 1e9,
                     output.state.y * 1e9,
                     output.state.z * 1e9,
                     output.state.theta_x,
                     output.state.theta_y,
-                    output.state.theta_z);
+                    output.state.theta_z,
+                    (unsigned long long)litho_shm::atomic_load_u64(&shm_->header.torn_write_detected),
+                    (unsigned long long)litho_shm::atomic_load_u64(&shm_->header.crc_mismatch_detected));
                 ::fflush(stdout);
             }
         }
@@ -230,6 +255,7 @@ private:
             }
             frame.frame_index = decoded.frame_seq;
             frame.hw_timestamp_ns = hw_ts_ns;
+            frame.reserved = 0;
 
             int32_t rc = ekf_process_frame(&frame, &ekf_out);
             if (rc == 0) {
@@ -254,11 +280,12 @@ private:
         while (g_running.load(std::memory_order_acquire)) {
             uint64_t processed = poller.frames_processed();
             if (processed - last_report >= 100000) {
-                ::fprintf(stdout, "[LIVE] frames=%lu cycles=%lu x=%.3fnm y=%.3fnm z=%.3fnm\n",
+                ::fprintf(stdout, "[LIVE] frames=%lu cycles=%lu x=%.3fnm y=%.3fnm z=%.3fnm torn=%llu\n",
                     processed, poller.poll_cycles(),
                     ekf_out.state.x * 1e9,
                     ekf_out.state.y * 1e9,
-                    ekf_out.state.z * 1e9);
+                    ekf_out.state.z * 1e9,
+                    (unsigned long long)litho_shm::atomic_load_u64(&shm_->header.torn_write_detected));
                 ::fflush(stdout);
                 last_report = processed;
             }
@@ -270,22 +297,50 @@ private:
         return 0;
     }
 
-    void push_to_shm(const InterferometerFrame& frame) noexcept {
+    void push_to_shm(const InterferometerFrame& input_frame) noexcept {
         if (!shm_) return;
 
-        uint64_t h = shm_->head.load(std::memory_order_relaxed);
-        uint64_t t = shm_->tail.load(std::memory_order_acquire);
+        uint64_t h = litho_shm::atomic_load_u64(&shm_->header.head);
+        uint64_t t = litho_shm::atomic_load_u64(&shm_->header.tail);
 
-        if (h - t >= 4096) {
+        if (h - t >= SHM_RING_CAPACITY) {
+            litho_shm::atomic_store_u64(&shm_->header.overflow_count,
+                litho_shm::atomic_load_u64(&shm_->header.overflow_count) + 1);
             return;
         }
 
-        size_t idx = h % 4096;
-        shm_->slots[idx] = frame;
-        shm_->head.store(h + 1, std::memory_order_release);
+        const size_t idx = h % SHM_RING_CAPACITY;
+        SeqLockFrameSlot& slot = shm_->slots[idx];
+
+        const uint32_t cur_version = litho_shm::atomic_load_u32(&slot.version_begin);
+        const uint32_t write_version = (cur_version & 0xFFFFFFFEu) + 1u;
+
+        litho_shm::atomic_store_u32(&slot.version_begin, write_version);
+
+        litho_shm::memory_barrier_seqcst();
+
+        InterferometerFrame sealed_frame = input_frame;
+        litho_shm::prepare_frame_seal(sealed_frame);
+
+        ::memcpy(&slot.frame, &sealed_frame, sizeof(InterferometerFrame));
+
+        litho_shm::memory_barrier_release();
+        asm volatile("" ::: "memory");
+
+        litho_shm::atomic_store_u32(&slot.version_end, write_version);
+
+        litho_shm::memory_barrier_seqcst();
+
+        litho_shm::atomic_store_u32(&slot.version_begin, write_version + 1u);
+
+        litho_shm::memory_barrier_release();
+
+        litho_shm::atomic_store_u64(&shm_->header.head, h + 1);
+
+        litho_shm::memory_barrier_seqcst();
     }
 
-    SharedRingBufferLayout* shm_ = nullptr;
+    SharedRingLayout* shm_ = nullptr;
 };
 
 }
